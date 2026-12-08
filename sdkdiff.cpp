@@ -3035,6 +3035,7 @@ do_getdata(
         pwzText = view_gettextW(view, cdlist->row, col);
         if (pwzText && cd->nchars)
         {
+            HeapFree(GetProcessHeap(), NULL, cd->pwzText);
             cd->pwzText = (WCHAR*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cd->nchars * sizeof(*cd->pwzText));
             if (cd->pwzText == NULL)
 				return (FALSE);

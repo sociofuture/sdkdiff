@@ -133,6 +133,7 @@ line_delete(LINE line)
 
     /* free up text space */
     HeapFree(GetProcessHeap(), NULL, line->text);
+    HeapFree(GetProcessHeap(), NULL, line->pwzText);
 
     /* free up line itself only if not on list */
     if (line->flags & LF_DISCARD) {

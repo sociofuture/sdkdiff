@@ -189,28 +189,60 @@ static bool IsUtf8(LPCSTR src, int cb)
 	return false;
 }
 
-/* Convert UTF-8 text to the ANSI code page, dropping a byte order mark.
- * dst may be the same as src.  Returns the new length, or -1 if the text
- * is not UTF-8, in which case dst is not touched.
+/* If the line is UTF-8, return it in the same two forms as a line of a
+ * Unicode file: the wide text for display, and an ANSI copy for comparing,
+ * in which characters not in the code page are written as xFFFF.
+ * A byte order mark is dropped.  delim is appended if it is not zero.
+ * cb must not exceed MAX_LINE_LENGTH.  The results are valid until the
+ * next call on the same thread.
  */
-static int Utf8ToAcp(LPCSTR src, int cb, LPSTR dst, int cbDst)
+static BOOL FConvertUtf8(LPCSTR src, int cb, char delim,
+                         LPSTR *ppsz, int *pcch, LPWSTR *ppwz, int *pcwch)
 {
-	// a line can be as long as the whole file buffer
-	WCHAR buffer[BUFFER_SIZE];
+	// one more for the delimiter
+	static __declspec(thread) WCHAR wide[MAX_LINE_LENGTH + 1];
+	// 2 bytes of UTF-8 can become the 5 characters of xFFFF
+	static __declspec(thread) char ansi[MAX_LINE_LENGTH * 3];
+	static const char rgHex[] = "0123456789ABCDEF";
 
-	if (!IsUtf8(src, cb)) {
-		return -1;
+	// if the code page is UTF-8, the bytes can be used as they are
+	if (GetACP() == CP_UTF8 || cb > MAX_LINE_LENGTH || !IsUtf8(src, cb)) {
+		return FALSE;
 	}
-	int cwch = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, cb, buffer, _countof(buffer));
+	int cwch = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, cb, wide, MAX_LINE_LENGTH);
 	if (cwch <= 0) {
-		return -1;
+		return FALSE;
 	}
-	int skip = (buffer[0] == 0xFEFF) ? 1 : 0;
-	if (cwch == skip) {
-		return 0;
+	LPWSTR pwz = wide;
+	if (*pwz == 0xFEFF) {
+		++pwz;
+		--cwch;
 	}
-	int length = ::WideCharToMultiByte(CP_ACP, 0, buffer + skip, cwch - skip, dst, cbDst, NULL, NULL);
-	return length > 0 ? length : -1;
+
+	int cch = 0;
+	for (int i = 0; i < cwch; ++i) {
+		WCHAR wc = pwz[i];
+		BOOL used = FALSE;
+		int n = ::WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, &wc, 1, ansi + cch, 2, NULL, &used);
+		if (n > 0 && !used) {
+			cch += n;
+		} else {
+			ansi[cch++] = 'x';
+			for (int shift = 12; shift >= 0; shift -= 4) {
+				ansi[cch++] = rgHex[(wc >> shift) & 0xf];
+			}
+		}
+	}
+	if (delim) {
+		ansi[cch++] = delim;
+		pwz[cwch++] = (BYTE)delim;
+	}
+
+	*ppsz = ansi;
+	*pcch = cch;
+	*ppwz = pwz;
+	*pcwch = cwch;
+	return TRUE;
 }
 
 static BOOL FFindEOL(FILEBUFFER fbuf, LPSTR *ppszLine, int *pcch, LPWSTR *ppwzLine, int *pcwch)
@@ -286,15 +318,11 @@ static BOOL FFindEOL(FILEBUFFER fbuf, LPSTR *ppszLine, int *pcch, LPWSTR *ppwzLi
 		// negatively
 		if (delims[*(LPBYTE)psz]) {
 			int cb = (int)(psz - fbuf->start);
-			int length = Utf8ToAcp(fbuf->start, cb, fbuf->start, cb);
-			if (length >= 0) {
-				// keep the delimiter after the converted text
-				fbuf->start[length] = *psz;
-			} else {
-				length = cb;
+			if (fbuf->fUnicode ||
+			    !FConvertUtf8(fbuf->start, cb, *psz, ppszLine, pcch, ppwzLine, pcwch)) {
+				*pcch = cb + 1;
+				*ppszLine = fbuf->start;
 			}
-			*pcch = length + 1;
-			*ppszLine = fbuf->start;
 			fbuf->start = psz + 1;
 			return TRUE;
 		}
@@ -304,16 +332,14 @@ static BOOL FFindEOL(FILEBUFFER fbuf, LPSTR *ppszLine, int *pcch, LPWSTR *ppwzLi
 		if (too_long && len >= MAX_LINE_LENGTH - 4) {
 			bool boundary = utf8 ? (psz[1] & 0xC0) != 0x80 : !in_sjis;
 			if (boundary || len >= MAX_LINE_LENGTH - 1) {
-				// return a copy, so that '\n' does not overwrite the next byte
-				static __declspec(thread) char piece[MAX_LINE_LENGTH];
-				int length = Utf8ToAcp(fbuf->start, len, piece, MAX_LINE_LENGTH - 1);
-				if (length < 0) {
+				if (!FConvertUtf8(fbuf->start, len, '\n', ppszLine, pcch, ppwzLine, pcwch)) {
+					// return a copy, so that '\n' does not overwrite the next byte
+					static __declspec(thread) char piece[MAX_LINE_LENGTH];
 					memcpy(piece, fbuf->start, len);
-					length = len;
+					piece[len] = '\n';
+					*pcch = len + 1;
+					*ppszLine = piece;
 				}
-				piece[length] = '\n';
-				*pcch = length + 1;
-				*ppszLine = piece;
 				fbuf->start = psz + 1;
 				return TRUE;
 			}
@@ -481,9 +507,8 @@ readfile_next(
     fbuf->start += *plen;
 
     /* the last line of a file may have no delimiter */
-    int length = Utf8ToAcp(cstart, *plen, cstart, *plen);
-    if (length >= 0) {
-        *plen = length;
+    if (!fbuf->fUnicode && *plen > 0) {
+        FConvertUtf8(cstart, *plen, 0, &cstart, plen, ppwz, pcwch);
     }
 
     if (*plen == 0) {
