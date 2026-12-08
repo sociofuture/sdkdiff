@@ -148,7 +148,7 @@ void compitem_freefilename(COMPITEM item, int option, LPSTR filename);
  * if savename is not null, write the item out to savename using compopts.
  * otherwise, prompt by dialog for filename and options.
  */
-LPSTR compitem_savecomp(VIEW view, COMPITEM ci, LPSTR savename, int listopts);
+BOOL compitem_savecomp(VIEW view, COMPITEM ci, LPSTR savename, int listopts);
 
 
 /*

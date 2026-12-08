@@ -178,6 +178,41 @@ readfile_setdelims(
 } /* readfile_setdelims */
 
 
+/* TRUE if the bytes are valid UTF-8 and not plain ASCII */
+static bool IsUtf8(LPCSTR src, int cb)
+{
+	for (int i = 0; i < cb; ++i) {
+		if (src[i] & 0x80) {
+			return ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, cb, NULL, 0) > 0;
+		}
+	}
+	return false;
+}
+
+/* Convert UTF-8 text to the ANSI code page, dropping a byte order mark.
+ * dst may be the same as src.  Returns the new length, or -1 if the text
+ * is not UTF-8, in which case dst is not touched.
+ */
+static int Utf8ToAcp(LPCSTR src, int cb, LPSTR dst, int cbDst)
+{
+	// a line can be as long as the whole file buffer
+	WCHAR buffer[BUFFER_SIZE];
+
+	if (!IsUtf8(src, cb)) {
+		return -1;
+	}
+	int cwch = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, cb, buffer, _countof(buffer));
+	if (cwch <= 0) {
+		return -1;
+	}
+	int skip = (buffer[0] == 0xFEFF) ? 1 : 0;
+	if (cwch == skip) {
+		return 0;
+	}
+	int length = ::WideCharToMultiByte(CP_ACP, 0, buffer + skip, cwch - skip, dst, cbDst, NULL, NULL);
+	return length > 0 ? length : -1;
+}
+
 static BOOL FFindEOL(FILEBUFFER fbuf, LPSTR *ppszLine, int *pcch, LPWSTR *ppwzLine, int *pcwch)
 {
     LPSTR psz;
@@ -217,63 +252,31 @@ static BOOL FFindEOL(FILEBUFFER fbuf, LPSTR *ppszLine, int *pcch, LPWSTR *ppwzLi
         }
     }
 #else
-	int sjis_score = 0;
-	int utf8_score = 0;
 	bool in_sjis = false;
-	bool in_utf8_2 = false;
-	int in_utf8_3 = 0;
-	for (psz = fbuf->start; psz < fbuf->last; ++psz) {
-		if ((fbuf->start - psz) >= MAX_LINE_LENGTH) {
-			*psz = 10;
-		}
+	bool utf8 = false;
 
+	// Is the line longer than MAX_LINE_LENGTH?  Unicode files are left alone,
+	// because their ANSI lines must stay in step with the wide lines above.
+	bool too_long = !fbuf->fUnicode && (fbuf->last - fbuf->start) > MAX_LINE_LENGTH;
+	for (int i = 0; too_long && i < MAX_LINE_LENGTH; ++i) {
+		if (delims[(BYTE)fbuf->start[i]]) {
+			too_long = false;
+		}
+	}
+
+	if (too_long) {
+		// check the head of the line, cut back to a character boundary
+		int n = MAX_LINE_LENGTH - 8;
+		while (n > 0 && (fbuf->start[n] & 0xC0) == 0x80) {
+			--n;
+		}
+		utf8 = IsUtf8(fbuf->start, n);
+	}
+
+	for (psz = fbuf->start; psz < fbuf->last; ++psz) {
+		// follow Shift_JIS character boundaries, for splitting a long line
 		unsigned char c = *psz;
-		if (!in_sjis) {
-			if ((c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC)) {
-				in_sjis = true;
-			}
-		} else {
-			in_sjis = false;
-			if ((c >= 0x40 && c <= 0x7E) || (c >= 0x80 && c <= 0xFC)) {
-				sjis_score += 2;
-			} else {
-				sjis_score = -1;
-			}
-		}
-		bool prev_utf8_2 = in_utf8_2;
-		if (!in_utf8_2) {
-			if (c >= 0xC0 && c <= 0xDF) {
-				in_utf8_2 = true;
-			}
-		} else {
-			in_utf8_2 = false;
-			if (c >= 0x80 && c <= 0xBF) {
-				utf8_score += 2;
-			} else {
-				utf8_score = -1;
-			}
-		}
-		if (!prev_utf8_2 && !in_utf8_2) {
-			if (!in_utf8_3) {
-				if ((c >= 0xE0 && c <= 0xEF)) {
-					++in_utf8_3;
-				}
-			} else if (in_utf8_3 == 1) {
-				if (c >= 0x80 && c <= 0xBF) {
-					++in_utf8_3;
-				} else {
-					in_utf8_3 = 0;
-					utf8_score = -1;
-				}
-			} else {
-				in_utf8_3 = 0;
-				if (c >= 0x80 && c <= 0xBF) {
-					utf8_score += 3;
-				} else {
-					utf8_score = -1;
-				}
-			}
-		}
+		in_sjis = !in_sjis && ((c >= 0x81 && c <= 0x9F) || (c >= 0xE0 && c <= 0xFC));
 
 		if (!*psz) {
 			*psz = '.';
@@ -282,35 +285,38 @@ static BOOL FFindEOL(FILEBUFFER fbuf, LPSTR *ppszLine, int *pcch, LPWSTR *ppwzLi
 		// use LPBYTE cast to make sure sign extension doesn't index
 		// negatively
 		if (delims[*(LPBYTE)psz]) {
-			// reset score if lead byte is not terminated
-			if (in_sjis) {
-				sjis_score = -1;
+			int cb = (int)(psz - fbuf->start);
+			int length = Utf8ToAcp(fbuf->start, cb, fbuf->start, cb);
+			if (length >= 0) {
+				// keep the delimiter after the converted text
+				fbuf->start[length] = *psz;
+			} else {
+				length = cb;
 			}
-			if (in_utf8_2 || in_utf8_3) {
-				utf8_score = -1;
-			}
-
-			if (utf8_score > 0 && utf8_score >= sjis_score) {
-				// convert to DBCS from UTF-8
-				WCHAR buffer[MAX_LINE_LENGTH];
-				int dbcs_buf_length = psz - fbuf->start;
-				int length = ::MultiByteToWideChar(CP_UTF8, 0, fbuf->start, dbcs_buf_length, buffer, BUFFER_SIZE);
-				if (length > 0) {
-					length = ::WideCharToMultiByte(CP_ACP, 0, buffer, length, fbuf->start, dbcs_buf_length, NULL, NULL);
-					if (length > 0) {
-						*(fbuf->start + length) = 10;
-						*pcch = length + 1;
-						*ppszLine = fbuf->start;
-						fbuf->start = psz + 1;
-						return TRUE;
-					}
-				}
-			}
-
-			*pcch = (UINT)(psz - fbuf->start) + 1;
+			*pcch = length + 1;
 			*ppszLine = fbuf->start;
-			fbuf->start += *pcch;
+			fbuf->start = psz + 1;
 			return TRUE;
+		}
+
+		// split a too long line between two characters, leaving room for '\n'
+		int len = (int)(psz - fbuf->start) + 1;
+		if (too_long && len >= MAX_LINE_LENGTH - 4) {
+			bool boundary = utf8 ? (psz[1] & 0xC0) != 0x80 : !in_sjis;
+			if (boundary || len >= MAX_LINE_LENGTH - 1) {
+				// return a copy, so that '\n' does not overwrite the next byte
+				static __declspec(thread) char piece[MAX_LINE_LENGTH];
+				int length = Utf8ToAcp(fbuf->start, len, piece, MAX_LINE_LENGTH - 1);
+				if (length < 0) {
+					memcpy(piece, fbuf->start, len);
+					length = len;
+				}
+				piece[length] = '\n';
+				*pcch = length + 1;
+				*ppszLine = piece;
+				fbuf->start = psz + 1;
+				return TRUE;
+			}
 		}
 	}
 #endif
@@ -442,6 +448,7 @@ readfile_next(
     {
         cbFree = sizeof(fbuf->buffer) - (UINT)((LPBYTE)fbuf->last - (LPBYTE)fbuf->start);
         if (ReadFile(fbuf->fh, fbuf->last, cbFree, &cbRead, NULL) &&
+            cbRead == cbFree &&     // not at the end of the file
             DBCScharType(fbuf->last, cbRead-1) == CT_LEAD)
         {
             cbRead--;
@@ -472,6 +479,12 @@ readfile_next(
     *plen = (int)(fbuf->last - fbuf->start);
     cstart = fbuf->start;
     fbuf->start += *plen;
+
+    /* the last line of a file may have no delimiter */
+    int length = Utf8ToAcp(cstart, *plen, cstart, *plen);
+    if (length >= 0) {
+        *plen = length;
+    }
 
     if (*plen == 0) {
         return(NULL);

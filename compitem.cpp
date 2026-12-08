@@ -462,28 +462,28 @@ compitem_getfilename(VIEW view, COMPITEM item, int option)
  * if savename is not null, write the list out to savename using compopts.
  * otherwise, prompt by dialog for filename and options.
  */
-LPSTR
+BOOL
 compitem_savecomp(VIEW view, COMPITEM item, LPSTR savename, int compopts)
 {
 	char		fname[2*MAX_PATH + 1];
 	HCURSOR		hcurs;
 
 	if (item == NULL) {
-		return NULL;
+		return FALSE;
 	}
 
 	if (savename == NULL) {
 		/* Ask for the filename - using gfile standard dialogs */
 		savename = fname;
 		if (!gfile_open(hwndClient, LoadRcString(IDS_SAVE_COMPFILE), ".txt", "*.txt", NULL, 0, savename)) {
-			return NULL;
+			return FALSE;
 		}
 	}
 	else {
 		HRESULT hr = StringCchCopy(fname, (2*MAX_PATH+1), savename);
 		if (FAILED(hr)) {
 			OutputError(hr, IDS_SAFE_COPY);
-			return NULL;
+			return FALSE;
 		}
 		GetFullPathName(savename, 2*MAX_PATH + 1, fname, NULL);
 		savename = fname;
@@ -492,12 +492,11 @@ compitem_savecomp(VIEW view, COMPITEM item, LPSTR savename, int compopts)
 	/* Write to file */
 	hcurs = SetCursor(LoadCursor(NULL, IDC_WAIT));
 	if (!compitem_writefile(view, item, savename, compopts)) {
-		return NULL;
+		return FALSE;
 	}
-	
-	/* Return filename */
+
 	SetCursor(hcurs);
-	return savename;
+	return TRUE;
 }
 
 /*
